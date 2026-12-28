@@ -457,12 +457,23 @@ function titleOf(q) {
 
 function recordMistake(q, answer, attempt = null) {
   const id = q.originalId || `${q.paper}/${q.id}`;
-  const record = data.mistakes[id];
+  const active = data.mistakes[id];
+  const record = active || data.mistakeHistory?.[id];
   const logged = attempt && (attempt.logged ||= {});
-  const sameAttempt = logged?.[id] === record?.viewed && Boolean(record);
+  const sameAttempt = Boolean(active && logged && active.viewed != null && logged[id] === active.viewed);
   const viewed = Math.max(Date.now(), (record?.viewed || 0) + 1);
   data.mistakes[id] = { count: (record?.count || 0) + (sameAttempt ? 0 : 1), answer, viewed };
+  if (data.mistakeHistory) delete data.mistakeHistory[id];
   if (logged) logged[id] = viewed;
+}
+
+function resolveMistake(q) {
+  const id = q.originalId || `${q.paper}/${q.id}`;
+  const record = data.mistakes[id];
+  if (!record) return false;
+  (data.mistakeHistory ||= {})[id] = record;
+  delete data.mistakes[id];
+  return true;
 }
 
 function activeMistakes(filterSubject) {
@@ -785,7 +796,10 @@ function submit() {
   if (readonly) return;
   for (const q of paper.questions) {
     const answer = attempt.answers[q.id];
-    if (grade(q, answer).state === "wrong" && !(practice && attempt.checked?.[q.id])) recordMistake(q, answer, attempt);
+    if (practice && attempt.checked?.[q.id]) continue;
+    const state = grade(q, answer).state;
+    if (state === "wrong") recordMistake(q, answer, attempt);
+    else if (state === "correct" && isMistakePaper(paper.id)) resolveMistake(q);
   }
   const record = paperRecord(paper.id);
   const lastKey = practice ? "practiceLast" : "last";
@@ -805,18 +819,18 @@ function renderMistakes() {
     const score = last && totals(practicePaper(id, last), last.answers);
     const practiceScore = practiceLast && totals(practicePaper(id, practiceLast), practiceLast.answers);
     return `<article class="paper-card mistake-paper" aria-label="${label}错题卷">
-      <div class="card-top"><span class="symbol">${icon("book")}</span>${draft ? '<span class="badge warn">重做中</span>' : ""}</div>
+      <div class="card-top"><span class="symbol">${icon("book")}</span>${draft || practiceDraft ? '<span class="badge warn">重做中</span>' : ""}</div>
       <div><h3>${label}错题卷</h3><p>${count ? `共 ${count} 道错题${draft && draft.questionIds.length !== count ? ` · 本次 ${draft.questionIds.length} 道` : ""}` : "暂无错题"}</p></div>
       <div class="mistake-paper-actions">
-        ${button(draft ? "继续重做" : "开始重做", "start", { value: id, type: "primary", glyph: "right", disabled: !count })}
-        ${button(practiceDraft ? "继续逐题练习" : "逐题练习", "start-practice", { value: id, glyph: "right", disabled: !count })}
+        ${button(draft ? "继续重做" : "开始重做", "start", { value: id, type: "primary", glyph: "right", disabled: !count && !draft })}
+        ${button(practiceDraft ? "继续逐题练习" : "逐题练习", "start-practice", { value: id, glyph: "right", disabled: !count && !practiceDraft })}
         ${button("查看错题与答案", "mistake-list", { value: category, type: "link", disabled: !count })}
         ${score ? button(`上次 ${score.earned} / ${score.max} 分`, "review", { value: id, type: "link" }) : ""}
         ${practiceScore ? button(`上次练习 ${practiceScore.earned} / ${practiceScore.max} 分`, "review-practice", { value: id, type: "link" }) : ""}
       </div>
     </article>`;
   });
-  return `<div class="page-heading"><div><h1>我的错题</h1><p>答错或标记不会的题目会自动收入对应的错题卷。</p></div></div><div class="paper-grid mistake-papers">${cards.join("")}</div>`;
+  return `<div class="page-heading"><div><h1>我的错题</h1><p>答错或标记不会的题目会自动加入；在错题集中答对后移出，再次答错会重新加入。</p></div></div><div class="paper-grid mistake-papers">${cards.join("")}</div>`;
 }
 
 function renderMistakeList() {
@@ -867,18 +881,21 @@ function checkRetry() {
     if (!existing) document.querySelector(".question-actions").insertAdjacentHTML("beforebegin", '<p id="retry-warning" class="feedback warn">请先作答，再检查答案。</p>');
     return;
   }
+  let removed = false;
   if (mark.state === "wrong") {
     recordMistake(q, value);
-    saveData();
-  }
+  } else if (mark.state === "correct") removed = resolveMistake(q);
+  if (mark.state === "wrong" || removed) saveData();
   retry.checked = true;
   render();
-  document.querySelector("#announcement").textContent = uncertainAnswerSignatures.has(explanationSignature(q)) ? "已按题库答案评分，结果需核对。" : mark.state === "correct" ? "回答正确。" : "回答有误。";
+  if (removed) document.querySelector(".question .feedback")?.insertAdjacentHTML("beforeend", '<p class="source-caption">本次答对，已移出错题集；再次答错会重新加入。</p>');
+  const message = uncertainAnswerSignatures.has(explanationSignature(q)) ? "已按题库答案评分，结果需核对。" : mark.state === "correct" ? "回答正确。" : "回答有误。";
+  document.querySelector("#announcement").textContent = message + (removed ? "已移出错题集。" : "");
 }
 
 function checkPractice() {
   if (view.page !== "quiz") return;
-  const { q, attempt, practice } = quizState();
+  const { q, paper, attempt, practice } = quizState();
   if (!practice || !q.answer || attempt.checked?.[q.id]) return;
   const value = attempt.answers[q.id];
   if (!answered(q, value)) {
@@ -891,9 +908,12 @@ function checkPractice() {
   const marked = grade(q, value);
   (attempt.checked ||= {})[q.id] = true;
   if (marked.state === "wrong") recordMistake(q, value, attempt);
+  const removed = marked.state === "correct" && isMistakePaper(paper.id) && resolveMistake(q);
   remember(attempt);
   render();
-  document.querySelector("#announcement").textContent = uncertainAnswerSignatures.has(explanationSignature(q)) ? "已按题库答案评分，结果需核对，解析已显示。" : `${marked.state === "correct" ? "回答正确" : "回答有误"}，正确答案与解析已显示。`;
+  if (removed) document.querySelector(".question .feedback")?.insertAdjacentHTML("beforeend", '<p class="source-caption">本次答对，已移出错题集；再次答错会重新加入。</p>');
+  const message = uncertainAnswerSignatures.has(explanationSignature(q)) ? "已按题库答案评分，结果需核对，解析已显示。" : `${marked.state === "correct" ? "回答正确" : "回答有误"}，正确答案与解析已显示。`;
+  document.querySelector("#announcement").textContent = message + (removed ? "已移出错题集。" : "");
 }
 
 function showModal(html, imageView = false) {
